@@ -50,8 +50,7 @@
     "miniflare": "^5.20261001.0-alpha",
     "playwright": "1.56.1",
     "typescript": "^7.0.2",
-    "wrangler": "^4.146.0",
-    "ws": "8.21.0"
+    "wrangler": "^4.146.0"
   },
   "repository": {
     "type": "git",
@@ -93,6 +92,7 @@
     "scripts/native-host-cli.mjs"
   ],
   "dependencies": {
-    "@block65/webcrypto-web-push": "2.0.0"
+    "@block65/webcrypto-web-push": "2.0.0",
+    "ws": "8.21.0"
   }
 }
