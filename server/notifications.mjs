@@ -30,6 +30,19 @@
 import { WebSocket } from 'ws';
 
 const MAX_SOCKETS_PER_PRINCIPAL = 8;
+// A socket whose peer stopped reading must not accumulate outbound data
+// forever: ws.send() buffers in process memory with no limit. Drop peers
+// whose backlog passes this line; they reconnect (the CLI already does)
+// and the inbox rescan covers anything missed.
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+// The hub used to only answer client pings and never initiate one, so a
+// half-open connection (dead peer, NAT timeout, sleeping laptop) stayed in
+// the hub forever and paid a token-validation DB query on every notify.
+// Ping on this cadence and drop peers silent for longer than the timeout.
+// Protocol ping/pong is auto-answered by every compliant client (ws lib,
+// browsers), so this is safe.
+const HEARTBEAT_INTERVAL_MS = 30000;
+const HEARTBEAT_TIMEOUT_MS = 90000;
 const WAKE_UNSUPPORTED = { supported: false, configured: false, source: null, wake_webhook: null, verification: null };
 
 async function validStreamKey(database, principal, token) {
@@ -63,12 +76,31 @@ function notificationSnapshot(connections, now = Date.now()) {
 }
 
 export function createNotifications(database) {
-  const hubs = new Map(); // name -> { sockets: Set<record> }
+  const hubs = new Map(); // name -> { name, sockets: Set<record> }
   const hubFor = (name) => {
     let hub = hubs.get(name);
-    if (!hub) { hub = { sockets: new Set() }; hubs.set(name, hub); }
+    if (!hub) { hub = { name, sockets: new Set() }; hubs.set(name, hub); }
     return hub;
   };
+
+  // Remove a socket record and drop its hub once empty, so the hubs map
+  // cannot grow with principals that no longer have any connection.
+  // terminate() on an already-closed socket is a no-op, so calling this
+  // from the 'close' handler and from send/heartbeat paths is safe.
+  function dropRecord(hub, record) {
+    hub.sockets.delete(record);
+    if (hub.sockets.size === 0) hubs.delete(hub.name);
+    try { record.ws.terminate(); } catch { /* Already closed. */ }
+  }
+
+  // Send only to a live, draining socket. Returns false when the record was
+  // dropped (dead peer, backlog over the line, or socket already closed).
+  function sendSafe(hub, record, data) {
+    if (record.ws.readyState !== WebSocket.OPEN) { dropRecord(hub, record); return false; }
+    if (record.ws.bufferedAmount > MAX_BUFFERED_BYTES) { dropRecord(hub, record); return false; }
+    try { record.ws.send(data); return true; }
+    catch { dropRecord(hub, record); return false; }
+  }
 
   async function notifySockets(hub) {
     for (const record of [...hub.sockets]) {
@@ -77,7 +109,7 @@ export function createNotifications(database) {
           ? validBrowserKey(database, record.principal, record.token)
           : validStreamKey(database, record.principal, record.token));
         if (!valid) { record.ws.close(4401, 'Connection revoked'); continue; }
-        record.ws.send(JSON.stringify({ type: 'mailbox_changed' }));
+        sendSafe(hub, record, JSON.stringify({ type: 'mailbox_changed' }));
       } catch { try { record.ws.close(1011, 'Reconnect'); } catch { /* Already closed. */ } }
     }
   }
@@ -141,9 +173,10 @@ export function createNotifications(database) {
       try { ws.close(1013, 'Too many connections'); } catch { /* Already closed. */ }
       return;
     }
-    const record = { ws, principal, token, browser, connectedAt: Date.now(), lastHeartbeat: null };
+    const record = { ws, principal, token, browser, connectedAt: Date.now(), lastHeartbeat: null, lastSeen: Date.now() };
     hub.sockets.add(record);
     ws.on('message', (data) => {
+      record.lastSeen = Date.now();
       const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
       if (text === 'ping') {
         record.lastHeartbeat = Date.now();
@@ -152,13 +185,28 @@ export function createNotifications(database) {
       }
       try { ws.close(1008, 'Notification stream is receive-only'); } catch { /* Already closed. */ }
     });
-    ws.on('close', () => hub.sockets.delete(record));
+    ws.on('pong', () => { record.lastSeen = Date.now(); });
+    ws.on('close', () => dropRecord(hub, record));
     ws.on('error', () => { try { ws.close(1011, 'Reconnect'); } catch { /* Already closed. */ } });
-    try { ws.send(JSON.stringify({ type: 'ready' })); }
-    catch { hub.sockets.delete(record); }
+    sendSafe(hub, record, JSON.stringify({ type: 'ready' }));
   }
 
+  // Reap half-open sockets: protocol ping on a cadence, drop peers silent
+  // for longer than the timeout. The HTTP server keeps the event loop alive,
+  // so unref() is safe here.
+  const heartbeat = setInterval(() => {
+    const now = Date.now();
+    for (const hub of hubs.values()) {
+      for (const record of [...hub.sockets]) {
+        if (now - record.lastSeen > HEARTBEAT_TIMEOUT_MS) { dropRecord(hub, record); continue; }
+        try { if (record.ws.readyState === WebSocket.OPEN) record.ws.ping(); } catch { dropRecord(hub, record); }
+      }
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  heartbeat.unref();
+
   function close() {
+    clearInterval(heartbeat);
     for (const hub of hubs.values()) {
       for (const record of hub.sockets) { try { record.ws.terminate(); } catch { /* Already closed. */ } }
       hub.sockets.clear();
